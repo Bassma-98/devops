@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1
 # Pin by digest before submitting (see README).
 ARG NODE_IMAGE=node:24-alpine3.23@sha256:5628fc5dfc8988bba1d56977ef27a39c4d42e3f33f6cf59c207e19e1379c8b35
-
+# hadolint ignore=DL3006
 FROM ${NODE_IMAGE} AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
-
+# hadolint ignore=DL3006
 FROM ${NODE_IMAGE} AS runtime
 ARG APP_VERSION=1.0.0
 ARG GIT_SHA=unknown
