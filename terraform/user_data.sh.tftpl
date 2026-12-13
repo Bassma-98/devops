@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euxo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+
+cat > /etc/app.env <<'ENV'
+IMAGE_REPO=${image_repo}
+APP_PORT=${app_port}
+APP_ENV=${app_env}
+AWS_REGION=${region}
+LOG_GROUP=${log_group}
+ENV
+
+cat > /usr/local/bin/deploy.sh <<'DEPLOY_SCRIPT'
+${deploy_script}
+DEPLOY_SCRIPT
+chmod 0755 /usr/local/bin/deploy.sh
+
+/usr/local/bin/deploy.sh '${image_tag}'
