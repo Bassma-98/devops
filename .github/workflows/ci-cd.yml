@@ -136,3 +136,16 @@ jobs:
           build-args: |
             APP_VERSION=${{ steps.version.outputs.version }}
             GIT_SHA=${{ github.sha }}
+
+  deploy:
+    name: Deploy to EC2
+    needs: publish
+    # Skipped until the EC2_INSTANCE_ID repository variable is set.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.EC2_INSTANCE_ID != ''
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      image_tag: ${{ github.sha }}
