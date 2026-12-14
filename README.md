@@ -2,7 +2,7 @@
 
 A small Node.js web service that is tested, scanned, containerised, deployed to AWS EC2 and run on a local Kubernetes cluster.
 
-This guide follows the assessment step by step. New to these tools? Do the steps in order.
+
 
 | Step | What you do | Status |
 |---|---|---|
@@ -11,7 +11,7 @@ This guide follows the assessment step by step. New to these tools? Do the steps
 | [3](#step-3-aws-infrastructure-with-terraform) | Create an AWS server and deploy to it | Done |
 | [4](#step-4-kubernetes) | Deploy to a local Kubernetes cluster | Done |
 | 5 | Observability stack (Prometheus, Grafana, Loki, Alloy, Node Exporter, cAdvisor) | Not implemented yet |
-| 6 | `system_health.sh` automation script | Not implemented yet |
+| [6](#step-6-health-check-script) | Monitor a server with `system_health.sh` | Done |
 
 Also see [Architecture](#architecture), [Deployment and rollback](#deployment-and-rollback-strategy), [Design decisions](#design-decisions), [Security](#security-considerations), [Cost](#cost-estimate) and [Troubleshooting](#troubleshooting).
 
@@ -42,7 +42,7 @@ flowchart LR
 
 The application already exposes Prometheus metrics at `/metrics` and writes JSON logs to stdout. The stack that collects them is not built yet.
 
-## Before you start
+## Before  starting
 
 | Tool | Needed for | Check it is installed |
 |---|---|---|
@@ -412,6 +412,108 @@ kubectl -n devops-task get hpa     # CPU shows a percentage after a minute or tw
 - EKS Pod Identity or IAM Roles for Service Accounts for AWS permissions.
 - Nodes and pods spread across multiple Availability Zones.
 
+## Step 6: Health check script
+
+`scripts/system_health.sh` reports CPU usage, memory usage, disk usage of mounted filesystems (`tmpfs` and `devtmpfs` excluded), load average and the top 5 processes by memory.
+
+It needs Linux and `jq` (`sudo apt-get install -y jq`).
+
+```mermaid
+flowchart TD
+  cron["cron, every 5 minutes"] --> args
+  manual[Manual run] --> args[Read flags]
+  args -->|invalid option or missing command| crit([Exit 2])
+  args --> collect["Collect CPU, memory, disk,<br/>load, top 5 processes"]
+  collect --> check{Any threshold exceeded?}
+  check -->|yes| warn["Print WARNING to stderr"]
+  check -->|no| report["Build text or JSON report"]
+  warn --> report
+  report --> rotate["Rotate log if 1 MiB or larger"]
+  rotate --> log["Print report and append to health_log.txt"]
+  log --> code{Warning raised?}
+  code -->|no| ok([Exit 0])
+  code -->|yes| w([Exit 1])
+```
+
+### 6.1 Run it
+
+```bash
+./scripts/system_health.sh          # text report
+./scripts/system_health.sh --json   # JSON report
+./scripts/system_health.sh --help   # all options
+```
+
+Each run prints the report and appends it to `health_log.txt` in the current directory.
+
+### 6.2 Thresholds and exit codes
+
+| Flag | Default | Warns when |
+|---|---|---|
+| `--cpu` | 90 | CPU usage is above this percentage |
+| `--mem` | 85 | Memory usage is above this percentage |
+| `--disk` | 80 | Any reported filesystem is above this percentage |
+
+| Exit code | Meaning |
+|---|---|
+| `0` | Healthy |
+| `1` | A threshold was exceeded; `[WARNING]` is printed to stderr |
+| `2` | Critical: the script could not run correctly, for example an invalid option or a missing command |
+
+To test the warnings:
+
+```bash
+./scripts/system_health.sh --cpu 0 --mem 0 --disk 0
+echo $?   # 1
+```
+
+### 6.3 Log rotation
+
+When `health_log.txt` reaches 1 MiB, the next run renames it to `health_log.txt.1`. Up to five old files are kept.
+
+### 6.4 Run every 5 minutes
+
+Run `crontab -e` and add this line, replacing the path with your clone:
+
+```cron
+*/5 * * * * cd /path/to/devops && ./scripts/system_health.sh >/dev/null 2>&1
+```
+
+The `cd` makes the log land in the repository folder. Check it with `crontab -l` and `tail health_log.txt`. Cron output is discarded, so warnings and exit codes are not sent anywhere; only the measurements are logged.
+
+### Evidence
+
+Text report (exit code 0):
+
+![Health check](screenshots/step-6a-health-check.png)
+
+JSON report:
+
+![JSON output, first part](screenshots/step-6b-json-output.png)
+
+![JSON output, second part](screenshots/step-6b2-json-output.png)
+
+Warnings (exit code 1):
+
+![Warning test](screenshots/step-6c-warning-test.png)
+
+ShellCheck with no warnings:
+
+![ShellCheck](screenshots/step-6d-shellcheck.png)
+
+Log rotation:
+
+![Log rotation](screenshots/step-6e-log-rotation.png)
+
+Cron schedule and a scheduled run:
+
+![Cron schedule](screenshots/step-6f-cron-schedule.png)
+
+![Cron execution](screenshots/step-6g-cron-execution.png)
+
+Invalid option (exit code 2):
+
+![Critical exit code](screenshots/step-6h-critical-exit-code.png)
+
 ## Deployment and rollback strategy
 
 **Release:** open a pull request, wait for the checks, then merge. The push to `main` builds the image, pushes it and deploys that commit SHA to production. Staging can be provisioned with the same code, but the pipeline does not deploy to it.
@@ -492,7 +594,8 @@ A highly available version with two instances and an Application Load Balancer w
 - Fail the pipeline if a version tag already exists.
 - Replace `AWS-RunShellScript` with a custom SSM document that only runs `deploy.sh`.
 - Create the OIDC provider in the Terraform bootstrap.
+- Send `system_health.sh` warnings to Slack or Discord.
 
 ## Use of AI tools
 
-I used AI tools (Claude) to check the repository against the task requirements and to draft this documentation. I can explain every part of the submission.
+I used AI tools (Claude) to check the repository against the task requirements and to draft this documentation.
