@@ -10,7 +10,7 @@ A small Node.js web service that is tested, scanned, containerised, deployed to 
 | [2](#step-2-cicd-pipeline) | Check and publish the image with GitHub Actions | Done |
 | [3](#step-3-aws-infrastructure-with-terraform) | Create an AWS server and deploy to it | Done |
 | [4](#step-4-kubernetes) | Deploy to a local Kubernetes cluster | Done |
-| 5 | Observability stack (Prometheus, Grafana, Loki, Alloy, Node Exporter, cAdvisor) | Not implemented yet |
+| [5](#Observability stack) | Prometheus, Grafana, Loki, Alloy, Node Exporter, cAdvisor | Done |
 | [6](#step-6-health-check-script) | Monitor a server with `system_health.sh` | Done |
 
 Also see [Architecture](#architecture), [Deployment and rollback](#deployment-and-rollback-strategy), [Design decisions](#design-decisions), [Security](#security-considerations), [Cost](#cost-estimate) and [Troubleshooting](#troubleshooting).
@@ -40,7 +40,7 @@ flowchart LR
   hpa[HPA on CPU] --> pods
 ```
 
-The application already exposes Prometheus metrics at `/metrics` and writes JSON logs to stdout. The stack that collects them is not built yet.
+The application already exposes Prometheus metrics at `/metrics` and writes JSON logs to stdout. The stack that collects them is built in Step 5 (#step-5-observability-stack).
 
 ## Before  starting
 
@@ -412,6 +412,210 @@ kubectl -n devops-task get hpa     # CPU shows a percentage after a minute or tw
 - EKS Pod Identity or IAM Roles for Service Accounts for AWS permissions.
 - Nodes and pods spread across multiple Availability Zones.
 
+## Step 5: Observability Stack
+
+This step adds a complete local monitoring and logging stack using Prometheus, Grafana, Loki, Grafana Alloy, Node Exporter and cAdvisor.
+
+### 5.1 Architecture
+
+The monitoring stack collects application metrics, host metrics, container metrics and application logs.
+
+```mermaid
+flowchart TD
+    app["Node.js Application"]
+
+    app -->|" /metrics "| prom["Prometheus"]
+    app -->|"JSON logs to stdout"| alloy["Grafana Alloy"]
+
+    node["Node Exporter"] -->|"Host metrics"| prom
+    cadvisor["cAdvisor"] -->|"Container metrics"| prom
+
+    alloy -->|"Container logs"| loki["Loki"]
+
+    prom --> grafana["Grafana"]
+    loki --> grafana
+
+    grafana --> dashboards["Application, Host & Container Dashboards"]
+    prom --> alerts["4 Prometheus Alert Rules"]
+```
+
+### 5.2 Components
+
+| Component | Purpose |
+|---|---|
+| Prometheus | Collects and stores metrics from the application, Node Exporter and cAdvisor |
+| Grafana | Displays metrics and logs through provisioned dashboards |
+| Loki | Stores and makes container logs searchable |
+| Grafana Alloy | Discovers Docker containers and forwards their logs to Loki |
+| Node Exporter | Exposes host CPU, memory, disk and network metrics |
+| cAdvisor | Exposes container resource usage metrics |
+
+### 5.3 Start the monitoring stack
+
+The monitoring configuration is maintained in `docker-compose.monitoring.yml`.
+
+Create the shared internal Docker network if it does not already exist:
+
+```bash
+docker network create --driver bridge --internal devops-monitoring
+```
+
+Create a `.env` file in the project root containing Grafana credentials:
+
+```env
+GRAFANA_ADMIN_USER=admin
+GRAFANA_ADMIN_PASSWORD=your-strong-password
+```
+
+Protect the credentials:
+
+```bash
+chmod 600 .env
+```
+
+The `.env` file is excluded from Git.
+
+Start the application and monitoring stack:
+
+```bash
+docker compose up -d --build
+docker compose -f docker-compose.monitoring.yml up -d
+```
+
+Check the running containers:
+
+```bash
+docker compose ps
+docker compose -f docker-compose.monitoring.yml ps
+```
+
+Open Grafana:
+
+`http://localhost:3000`
+
+Sign in using the credentials configured in `.env`.
+
+### 5.4 Metrics collection
+
+Prometheus uses a 15-second scrape interval and collects metrics from three targets:
+
+| Job | Target | Metrics |
+|---|---|---|
+| app | `app:8080` | Application metrics from `/metrics` |
+| node | `node-exporter:9100` | Host resource metrics |
+| cadvisor | `cadvisor:8080` | Container resource metrics |
+
+Prometheus retains metrics for 7 days.
+
+The application exposes request counts, HTTP error counts and request latency histograms.
+
+### 5.5 Log collection
+
+Grafana Alloy uses Docker service discovery to collect logs from containers.
+
+Application logs are written as JSON to stdout. Alloy parses the application log fields, including `level` and request `path`, and forwards the logs to Loki.
+
+The `level` field is used as a label. The request path remains a parsed field rather than a label to avoid unnecessary label cardinality.
+
+Loki retains logs for 7 days.
+
+Logs can be explored in Grafana using the Loki datasource.
+
+### 5.6 Grafana dashboards
+
+Three dashboards are provisioned from JSON files in `monitoring/grafana/dashboards/`.
+
+**Application dashboard**
+
+- HTTP request rate.
+- HTTP error rate.
+- p50, p95 and p99 request latency.
+- Application logs alongside application metrics.
+
+![Application dashboard](screenshots/Step-5-application-1.png)
+
+![Application dashboard - additional panels](screenshots/Step-5-application-2.png)
+
+**Host dashboard**
+
+- CPU usage.
+- Memory usage.
+- Disk usage.
+- Network activity.
+
+![Host dashboard](screenshots/Step-5-host.png)
+
+**Container dashboard**
+
+- Per-container CPU usage.
+- Per-container memory usage.
+- Memory usage relative to the configured container limit.
+
+![Container dashboard](screenshots/Step-5-container.png)
+
+**Loki logs**
+
+![Loki logs in Grafana Explore](screenshots/Step-5-loki.png)
+
+### 5.7 Alert rules
+
+Four alert rules are configured in `monitoring/prometheus/alerts.yml`.
+
+| Alert | Condition | Evaluation duration |
+|---|---|---|
+| ApplicationDown | Application scrape target is down | 1 minute |
+| HighErrorRate | HTTP 5xx error rate exceeds 5% | 5 minutes |
+| HostDiskUsageHigh | Host root filesystem usage exceeds 80% | 5 minutes |
+| ContainerMemoryNearLimit | Container memory usage exceeds 90% of its limit | 2 minutes |
+
+The `for` duration prevents alerts from firing because of brief fluctuations.
+
+Why these values:
+
+- **ApplicationDown (1 minute):** an outage is urgent, but waiting about four scrapes ignores a short restart.
+- **HighErrorRate (5%, 5 minutes):** ignores isolated failures and catches a sustained problem.
+- **HostDiskUsageHigh (80%, 5 minutes):** leaves time to clean up before the disk fills.
+- **ContainerMemoryNearLimit (90%, 2 minutes):** warns before an out-of-memory kill. The wait is short because memory can grow quickly.
+
+Rules are evaluated by Prometheus and can be inspected through its Alerts and Rules pages.
+
+### 5.8 Security and resource considerations
+
+- Only Grafana is published to the host, on port 3000.
+- Prometheus, Loki, Alloy, Node Exporter and cAdvisor remain on the internal monitoring network.
+- Grafana credentials are supplied through environment variables rather than committed configuration files.
+- All monitoring images use explicit version tags.
+- Prometheus and Loki data are stored in Docker volumes.
+- Alloy requires read-only access to the Docker socket to discover containers and collect their logs.
+- Node Exporter uses read-only host filesystem mounts and host PID access to collect host metrics.
+- cAdvisor requires privileged access and host filesystem mounts to collect container resource metrics.
+
+These host-level mounts and permissions are necessary for the monitoring components to collect their respective metrics.
+
+### 5.9 Troubleshooting an application error spike
+
+When the Application dashboard shows an increase in HTTP errors:
+
+1. Open the Application dashboard in Grafana and inspect the request rate, error rate and latency panels.
+2. Open the Loki logs panel or Grafana Explore.
+3. Filter application logs using the `service="app"` selector.
+4. Inspect the log level, request path and error messages to identify the affected endpoint.
+5. Check the application container logs:
+
+```bash
+docker compose logs --tail=100 app
+```
+
+6. Check application health:
+
+```bash
+curl -i http://localhost:8080/health
+```
+
+7. Check the Prometheus alert status and investigate the relevant application errors before considering a restart or rollback.
+
+This workflow connects application metrics with the corresponding logs to help identify the source of an error spike.
+
 ## Step 6: Health check script
 
 `scripts/system_health.sh` reports CPU usage, memory usage, disk usage of mounted filesystems (`tmpfs` and `devtmpfs` excluded), load average and the top 5 processes by memory.
@@ -587,7 +791,6 @@ A highly available version with two instances and an Application Load Balancer w
 
 ## What I would improve with more time
 
-- Build the observability stack with dashboards and alerts.
 - Write `system_health.sh` with a systemd timer.
 - Put the app behind a load balancer with TLS, across two Availability Zones.
 - Deploy to staging first, with manual approval for production.
