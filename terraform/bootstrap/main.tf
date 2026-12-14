@@ -1,4 +1,4 @@
-# Run once per AWS account: creates the state bucket and the GitHub OIDC provider.
+# Run once per AWS account: creates the S3 bucket for Terraform state.
 terraform {
   required_version = ">= 1.10"
   required_providers {
