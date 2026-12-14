@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'echo "[ERROR] Failed at line $LINENO" >&2; exit 2' ERR
 
 # Default configuration
 LOG_FILE="health_log.txt"
@@ -139,8 +140,7 @@ read -r LOAD_1 LOAD_5 LOAD_15 _ < /proc/loadavg
 # Top five memory-consuming processes
 PROCESS_JSON=$(
     ps -eo pid=,comm=,%mem= --sort=-%mem |
-    head -n 5 |
-    awk '{
+    awk 'NR<=5 {
         pid=$1
         memory=$NF
         $1=""
